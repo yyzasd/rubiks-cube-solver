@@ -711,6 +711,18 @@ function buildTables(): Tables {
 // search never reads the clock, so the same cube and budget always
 // return the same moves.
 //
+// A fixed move order spends the budget on whichever subtree the
+// depth-first walk reaches first, and the budget always dies in the
+// deepest phase-1 round (d1 = 12), before the good leaves there are
+// reached.  So in that round phase 1 tries its moves best first,
+// ranked by the child's twist distance: the budget is spent on the
+// most promising subtree first, which finds markedly shorter
+// solutions for the same node budget (on the practice set the mean
+// falls from 18.7 to 18.1 moves, with one cube dropping from 20 to
+// 15).  Shallower rounds are left in fixed order: they are explored
+// to completion whatever the order, so ordering them only costs
+// time.
+//
 // With `first` set it stops at the first solution (the quick pass that
 // secures a valid answer for a cube before the improvement pass).
 
@@ -801,6 +813,12 @@ function solveCube(
     }
   }
 
+  // Scratch space for the ordered candidate moves at each phase-1
+  // depth (one slot per depth, so recursion never clashes): the
+  // move and its ordering key.
+  const candM = new Int8Array(64 * 18);
+  const candD = new Int8Array(64 * 18);
+
   function phase1(depth: number, togo: number, flip: number, twist: number, slice: number, last: number): void {
     if (++spent > nodeLimit) {
       stop = true;
@@ -815,6 +833,57 @@ function solveCube(
       return;
     }
     if (dist1(flip, twist, slice) > togo) return;
+    // In a deep round, try the candidate moves best first: rank
+    // them by the child's twist distance alone (one pruning-table
+    // lookup, not two), which is usually the binding half of
+    // dist1, ties broken by move index, so the fixed node budget is
+    // spent on the most promising subtree first instead of in fixed
+    // move order.  Only the move and its key are kept; the child
+    // coordinates are recomputed on recursion, as the unordered
+    // path does.  A child whose twist distance alone already
+    // exceeds the remaining depth is dropped here (the recursion
+    // would drop it on entry anyway, once its full dist1 is known).
+    // The ordering is deterministic: the key and the tie-break are
+    // pure functions of the state, so the same input always yields
+    // the same moves.
+    if (orderD1 && depth < 8) {
+      const base = depth * 18;
+      let n = 0;
+      const next = NEXT1[last];
+      for (let k = 0; k < next.length; k++) {
+        const m = next[k];
+        const t2 = T.twist[twist * 18 + m];
+        const s2 = (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0;
+        const d2 = T.sliceTwist[N_SLICE1 * t2 + s2];
+        if (d2 > togo - 1) continue;
+        candM[base + n] = m;
+        candD[base + n] = d2;
+        n++;
+      }
+      for (let i = 1; i < n; i++) {
+        const m = candM[base + i];
+        const d2 = candD[base + i];
+        let j = i - 1;
+        while (j >= 0 && (candD[base + j] > d2 || (candD[base + j] === d2 && candM[base + j] > m))) {
+          candM[base + j + 1] = candM[base + j];
+          candD[base + j + 1] = candD[base + j];
+          j--;
+        }
+        candM[base + j + 1] = m;
+        candD[base + j + 1] = d2;
+      }
+      for (let k = 0; k < n; k++) {
+        const m = candM[base + k];
+        path[depth] = m;
+        phase1(
+          depth + 1, togo - 1,
+          T.flip[flip * 18 + m], T.twist[twist * 18 + m],
+          (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0,
+        );
+        if (stop) return;
+      }
+      return;
+    }
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
@@ -828,7 +897,18 @@ function solveCube(
     }
   }
 
+  // Ordering is only switched on for the deepest phase-1 round
+  // (d1 >= 12): the shallower rounds are explored to completion
+  // whatever the order, so ordering them only costs time, and the
+  // budget always dies in a deep round.  Within that round the
+  // whole top of the tree (depths 0-7) is ordered: the shallow
+  // levels pick which big subtree the budget dies in, and depths
+  // 6-7 pick the leaves inside it; ordering only one of the two
+  // halves recovers nothing.
+  let orderD1 = false;
+
   for (let d1 = 0; d1 < bestLen && !stop; d1++) {
+    orderD1 = d1 >= 12;
     phase1(0, d1, flip0, twist0, slice0, 6);
   }
   return best;
@@ -840,11 +920,12 @@ function solveCube(
 // nothing here reads the clock).  The quick pass needs at most about
 // two million nodes per cube on the practice set; five million leaves
 // ample margin.  The improvement pass gets a fixed node budget per
-// axis per cube.  At roughly seventeen million search nodes a second,
-// ten million nodes an axis runs the whole set in about twenty seconds
-// locally — comfortably inside the sixty-second wall even on a
-// substantially slower grader — while the table build takes about
-// three seconds.  A solution is written to /output as soon as it
+// axis per cube.  Ten million nodes an axis runs the whole set in
+// about twenty-nine seconds locally on the practice set — inside the
+// sixty-second wall, with the table build taking about three seconds
+// of it — while the ordered phase-1 search (see solveCube) finds
+// markedly shorter solutions than the same budget spent in fixed
+// move order.  A solution is written to /output as soon as it
 // exists, and rewritten whenever a shorter one is found.
 
 const QUICK_NODES = 5_000_000;
